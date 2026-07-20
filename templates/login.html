@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>KFL CMS Login</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="login-page">
+    <main class="login-shell">
+        <section class="login-panel" aria-labelledby="login-title">
+            <div class="login-brand">
+                <div class="brand-mark" aria-label="KFL logo">KFL</div>
+                <h1 id="login-title">KFL CMS</h1>
+            </div>
+
+            <form id="login-form" class="login-form" autocomplete="on">
+                <label for="user_id">User ID</label>
+                <input id="user_id" name="user_id" type="text" autocomplete="username" required autofocus>
+
+                <label for="password">Password</label>
+                <input id="password" name="password" type="password" autocomplete="current-password" required>
+
+                <p id="login-message" class="form-message" role="status" aria-live="polite"></p>
+                <button class="primary-button" type="submit">Login</button>
+            </form>
+        </section>
+    </main>
+
+    <script src="/static/login.js"></script>
+</body>
+</html>

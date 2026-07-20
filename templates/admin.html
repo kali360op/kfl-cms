@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>KFL CMS Administrator</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="admin-page">
+    <div class="app-shell">
+        <header class="topbar">
+            <div class="topbar-brand">
+                <div class="brand-mark small" aria-label="KFL logo">KFL</div>
+                <div>
+                    <p class="section-kicker">Administrator</p>
+                    <h1>KFL CMS</h1>
+                </div>
+            </div>
+
+            <div class="topbar-meta">
+                <label class="vid-box">
+                    <span>VID</span>
+                    <input id="current-user-id" type="text" readonly value="">
+                </label>
+                <div class="date-box">
+                    <span id="today-date"></span>
+                    <strong id="clock-time"></strong>
+                </div>
+                <button id="logout-button" class="ghost-button" type="button">Logout</button>
+            </div>
+        </header>
+
+        <aside class="sidebar" aria-label="Main menu">
+            <nav id="main-menu" class="side-menu">
+                <button type="button" data-module="users" class="active">1. User</button>
+                <button type="button" data-module="employees">2. Emp.</button>
+                <button type="button" data-module="departments">3. Dept.</button>
+                <button type="button" data-module="designations">4. Desig.</button>
+                <button type="button" data-module="roles">5. Role</button>
+                <button type="button" data-module="reset">6. Reset Pwd</button>
+                <button type="button" data-module="complaints">7. CMS</button>
+            </nav>
+        </aside>
+
+        <main class="workspace">
+            <section class="workspace-head">
+                <div>
+                    <p id="module-kicker" class="section-kicker">Master</p>
+                    <h2 id="module-title">User Master</h2>
+                </div>
+                <div id="module-actions" class="module-actions"></div>
+            </section>
+
+            <section id="summary-strip" class="summary-strip" aria-label="Summary"></section>
+            <section id="form-section" class="form-section" aria-label="Record form"></section>
+            <section id="table-section" class="table-section" aria-label="Record list"></section>
+        </main>
+    </div>
+
+    <script src="/static/admin.js"></script>
+</body>
+</html>
