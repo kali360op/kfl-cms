@@ -39,6 +39,8 @@ const moduleDefs = {
         kicker: "Administrator",
         endpoint: "/api/users",
         listLabel: "Users",
+        deleteLabel: "Disable",
+        bulkImport: true,
         fields: [
             { name: "user_id", label: "User ID", required: true },
             { name: "full_name", label: "Full Name", required: true },
@@ -65,6 +67,8 @@ const moduleDefs = {
         kicker: "Administrator",
         endpoint: "/api/employees",
         listLabel: "Employees",
+        deleteLabel: "Disable",
+        bulkImport: true,
         fields: [
             { name: "employee_code", label: "Employee Code", required: true },
             { name: "employee_name", label: "Employee Name", required: true },
@@ -91,10 +95,10 @@ const moduleDefs = {
         kicker: "Administrator",
         endpoint: "/api/departments",
         listLabel: "Departments",
+        showAddButton: false,
         fields: [
             { name: "dept_code", label: "Dept. Code", required: true },
             { name: "dept_name", label: "Dept. Name", required: true },
-            { name: "description", label: "Description", type: "textarea", className: "wide" },
             { name: "is_active", label: "Active", type: "checkbox", defaultValue: 1 },
         ],
         columns: [
@@ -110,10 +114,10 @@ const moduleDefs = {
         kicker: "Administrator",
         endpoint: "/api/designations",
         listLabel: "Designations",
+        showAddButton: false,
         fields: [
             { name: "designation_code", label: "Designation Code", required: true },
             { name: "designation_name", label: "Designation Name", required: true },
-            { name: "grade", label: "Grade" },
             { name: "is_active", label: "Active", type: "checkbox", defaultValue: 1 },
         ],
         columns: [
@@ -129,12 +133,17 @@ const moduleDefs = {
         kicker: "Administrator",
         endpoint: "/api/roles",
         listLabel: "Roles",
+        showAddButton: false,
         fields: [
             { name: "role_code", label: "Role Code", required: true },
             { name: "role_name", label: "Role Name", required: true },
             { name: "priority", label: "Priority", type: "number", defaultValue: 99 },
             { name: "can_manage_users", label: "Users access", type: "checkbox" },
             { name: "can_manage_masters", label: "Master access", type: "checkbox" },
+            { name: "can_create_masters", label: "Create Master Data", type: "checkbox" },
+            { name: "can_update_masters", label: "Update Master Data", type: "checkbox" },
+            { name: "can_view_masters", label: "View Master Data", type: "checkbox" },
+            { name: "can_reset_own_password", label: "Self Password Reset", type: "checkbox" },
             { name: "can_manage_complaints", label: "CMS access", type: "checkbox", defaultValue: 1 },
             { name: "is_active", label: "Active", type: "checkbox", defaultValue: 1 },
         ],
@@ -152,6 +161,7 @@ const moduleDefs = {
         kicker: "Complaint System",
         endpoint: "/api/complaints",
         listLabel: "Complaints",
+        showAddButton: false,
         fields: [
             { name: "title", label: "Complaint Title", required: true, className: "wide" },
             { name: "category", label: "Category", type: "select", choices: categories, defaultValue: "General" },
@@ -423,9 +433,17 @@ function setHeading(def) {
 }
 
 function renderModuleActions(def) {
-    const addButton = def.allowAdd === false ? "" : `<button id="add-record" class="primary-button" type="button">Add</button>`;
+    const addButton = def.allowAdd === false || def.showAddButton === false
+        ? ""
+        : `<button id="add-record" class="primary-button" type="button">Add</button>`;
+    const bulkActions = def.bulkImport ? `
+        <input id="bulk-upload-file" type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+        <button id="download-csv-template" class="secondary-button" type="button">Template</button>
+        <button id="upload-csv" class="secondary-button" type="button">Bulk Upload</button>
+    ` : "";
     dom.moduleActions.innerHTML = `
         <span class="toast">${escapeHtml(state.notice)}</span>
+        ${bulkActions}
         ${addButton}
     `;
     const button = document.querySelector("#add-record");
@@ -435,6 +453,66 @@ function renderModuleActions(def) {
             state.notice = "";
             renderForm(def);
         });
+    }
+    const templateButton = document.querySelector("#download-csv-template");
+    if (templateButton) {
+        templateButton.addEventListener("click", downloadCsvTemplate);
+    }
+    const uploadButton = document.querySelector("#upload-csv");
+    if (uploadButton) {
+        uploadButton.addEventListener("click", () => document.querySelector("#bulk-upload-file").click());
+    }
+    const fileInput = document.querySelector("#bulk-upload-file");
+    if (fileInput) {
+        fileInput.addEventListener("change", () => uploadBulkCsv(def, fileInput));
+    }
+}
+
+function downloadCsvTemplate() {
+    const csv = "Depatment,Designation,Employee,Role\n";
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    link.download = "employee-user-import-template.csv";
+    link.click();
+    URL.revokeObjectURL(link.href);
+}
+
+async function uploadBulkCsv(def, input) {
+    const file = input.files[0];
+    if (!file) {
+        return;
+    }
+    try {
+        const isExcel = file.name.toLowerCase().endsWith(".xlsx");
+        const payload = { target: state.activeModule, file_name: file.name };
+        if (isExcel) {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            let binary = "";
+            for (let index = 0; index < bytes.length; index += 0x8000) {
+                binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+            }
+            payload.file_data = btoa(binary);
+        } else {
+            payload.csv = await file.text();
+        }
+        const response = await fetch("/api/bulk-import", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            window.alert(data.error || "CSV import failed");
+            return;
+        }
+        state.notice = `${data.rows_processed} row(s) imported`;
+        state.editing = null;
+        await refreshOptions();
+        await loadModule(def === moduleDefs.users ? "users" : "employees");
+    } catch {
+        window.alert("Unable to import the CSV file");
+    } finally {
+        input.value = "";
     }
 }
 
@@ -488,8 +566,13 @@ function renderForm(def) {
     }
     const mode = state.editing ? "Update" : "Add";
     const fields = def.fields.map((field) => renderField(field)).join("");
+    const complaintName = state.editing
+        && ["hodDashboard", "technicalDashboard", "supervisorDashboard"].includes(state.activeModule)
+        ? `<div class="complaint-context"><span>Complaint</span><strong>${escapeHtml(state.editing.title || state.editing.complaint_no || "-")}</strong></div>`
+        : "";
     dom.form.innerHTML = `
         <form id="record-form" class="record-form">
+            ${complaintName}
             ${fields}
             <div class="form-actions">
                 <span id="form-message" class="form-message"></span>
@@ -508,6 +591,9 @@ function renderForm(def) {
 
 function renderField(field) {
     if (field.hideWhenEditing && state.editing) {
+        return "";
+    }
+    if (field.name === "is_active" && !state.editing) {
         return "";
     }
 
@@ -671,13 +757,14 @@ function renderTable(def) {
 function tableMarkup(def, rows) {
     const header = def.columns.map((col) => `<th>${escapeHtml(col.label)}</th>`).join("");
     const hasActions = def.allowEdit !== false || def.allowDelete !== false;
+    const deleteLabel = def.deleteLabel || "Delete";
     const body = rows.map((row) => `
         <tr>
             ${def.columns.map((col) => `<td>${cellValue(row, col)}</td>`).join("")}
             ${hasActions ? `<td>
                 <div class="row-actions">
                     ${def.allowEdit === false ? "" : `<button class="table-action" type="button" data-edit-id="${row.id}">Edit</button>`}
-                    ${def.allowDelete === false ? "" : `<button class="table-action danger" type="button" data-delete-id="${row.id}" ${Number(row.is_active) === 0 ? "disabled" : ""}>Delete</button>`}
+                    ${def.allowDelete === false ? "" : `<button class="table-action danger" type="button" data-delete-id="${row.id}" ${Number(row.is_active) === 0 ? "disabled" : ""}>${deleteLabel}</button>`}
                 </div>
             </td>` : ""}
         </tr>
@@ -697,7 +784,8 @@ async function deleteRecord(button, def) {
     const id = Number(button.dataset.deleteId);
     const row = state.data.find((item) => Number(item.id) === id);
     const label = rowLabel(row);
-    const confirmed = window.confirm(`Delete ${label}?`);
+    const actionLabel = def.deleteLabel || "Delete";
+    const confirmed = window.confirm(`${actionLabel} ${label}?`);
     if (!confirmed) {
         return;
     }
@@ -710,10 +798,10 @@ async function deleteRecord(button, def) {
         });
         const data = await response.json();
         if (!response.ok) {
-            window.alert(data.error || "Delete failed");
+            window.alert(data.error || `${actionLabel} failed`);
             return;
         }
-        state.notice = "Deleted";
+        state.notice = actionLabel === "Delete" ? "Deleted" : `${actionLabel}d`;
         state.editing = null;
         await refreshOptions();
         await loadModule(state.activeModule);
@@ -743,7 +831,9 @@ function filteredRows(rows) {
 }
 
 function renderResetPassword() {
-    const users = state.options.users || [];
+    const users = state.options.resetUsers || [];
+    const departments = state.options.allDepartments || [];
+    const isAdministrator = String(state.user?.user_id || "").toLowerCase() === "admin";
     dom.moduleKicker.textContent = "Administrator";
     dom.moduleTitle.textContent = "Reset Password";
     dom.moduleActions.innerHTML = `<span class="toast">${escapeHtml(state.notice)}</span>`;
@@ -757,47 +847,71 @@ function renderResetPassword() {
     dom.form.innerHTML = `
         <form id="reset-form" class="record-form">
             <div class="field wide">
-                <label for="target_user_id">User</label>
-                <select id="target_user_id" name="target_user_id" required>
+                <label for="department_id">Department</label>
+                <select id="department_id" name="department_id" required>
                     <option value="">Select</option>
-                    ${users.map((user) => `<option value="${user.id}">${escapeHtml(userLabel(user))}</option>`).join("")}
+                    ${departments.map((department) => `<option value="${department.id}">${escapeHtml(departmentLabel(department))}</option>`).join("")}
                 </select>
             </div>
             <div class="field">
-                <label for="new_password">New Password</label>
-                <input id="new_password" name="new_password" type="password" required>
-            </div>
-            <div class="field">
-                <label for="confirm_password">Confirm Password</label>
-                <input id="confirm_password" name="confirm_password" type="password" required>
+                <label for="target_user_id">User</label>
+                <select id="target_user_id" name="target_user_id" required disabled>
+                    <option value="">Select a department first</option>
+                </select>
             </div>
             <div class="form-actions">
                 <span id="reset-message" class="form-message"></span>
-                <button class="primary-button" type="submit">Update</button>
+                <button class="primary-button" type="submit">Reset to Default Password</button>
             </div>
         </form>
+        ${isAdministrator ? `
+            <form id="admin-password-form" class="record-form">
+                <div class="field wide">
+                    <label for="old_password">Administrator Password Reset</label>
+                    <input id="old_password" name="old_password" type="password" placeholder="Current password" required>
+                </div>
+                <div class="field">
+                    <label for="new_admin_password">New Password</label>
+                    <input id="new_admin_password" name="new_admin_password" type="password" required>
+                </div>
+                <div class="field">
+                    <label for="confirm_admin_password">Confirm New Password</label>
+                    <input id="confirm_admin_password" name="confirm_admin_password" type="password" required>
+                </div>
+                <div class="form-actions">
+                    <span id="admin-password-message" class="form-message"></span>
+                    <button class="primary-button" type="submit">Update Administrator Password</button>
+                </div>
+            </form>
+        ` : ""}
     `;
     dom.table.innerHTML = "";
 
     document.querySelector("#reset-form").addEventListener("submit", resetPassword);
+    document.querySelector("#department_id").addEventListener("change", (event) => {
+        renderResetUsers(users, event.target.value);
+    });
+    document.querySelector("#admin-password-form")?.addEventListener("submit", resetAdministratorPassword);
+}
+
+function renderResetUsers(users, departmentId) {
+    const select = document.querySelector("#target_user_id");
+    const departmentUsers = users.filter((user) => Number(user.department_id) === Number(departmentId));
+    select.disabled = !departmentId;
+    select.innerHTML = departmentId
+        ? `<option value="">Select</option>${departmentUsers.map((user) => `<option value="${user.id}">${escapeHtml(userLabel(user))}</option>`).join("")}`
+        : "<option value=\"\">Select a department first</option>";
 }
 
 async function resetPassword(event) {
     event.preventDefault();
     const form = event.currentTarget;
     const message = form.querySelector("#reset-message");
-    const newPassword = form.elements.new_password.value.trim();
-    const confirmPassword = form.elements.confirm_password.value.trim();
 
     message.textContent = "";
-    if (newPassword !== confirmPassword) {
-        message.textContent = "Passwords do not match";
-        return;
-    }
-
     const payload = {
+        department_id: form.elements.department_id.value,
         target_user_id: form.elements.target_user_id.value,
-        new_password: newPassword,
     };
 
     try {
@@ -811,7 +925,7 @@ async function resetPassword(event) {
             message.textContent = data.error || "Password reset failed";
             return;
         }
-        state.notice = "Password updated";
+        state.notice = "Password reset to default";
         await refreshOptions();
         renderResetPassword();
         window.setTimeout(() => {
@@ -820,6 +934,39 @@ async function resetPassword(event) {
         }, 1600);
     } catch {
         message.textContent = "Unable to reset password";
+    }
+}
+
+async function resetAdministratorPassword(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const message = form.querySelector("#admin-password-message");
+    const newPassword = form.elements.new_admin_password.value;
+    const confirmPassword = form.elements.confirm_admin_password.value;
+    message.textContent = "";
+    if (newPassword !== confirmPassword) {
+        message.textContent = "New passwords do not match";
+        return;
+    }
+    try {
+        const response = await fetch("/api/reset-password", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                action: "admin",
+                old_password: form.elements.old_password.value,
+                new_password: newPassword,
+            }),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            message.textContent = data.error || "Administrator password update failed";
+            return;
+        }
+        state.notice = "Administrator password updated";
+        renderResetPassword();
+    } catch {
+        message.textContent = "Unable to update administrator password";
     }
 }
 
@@ -914,6 +1061,18 @@ function permissionBadges(row) {
     }
     if (Number(row.can_manage_masters) === 1) {
         permissions.push("Masters");
+    }
+    if (Number(row.can_create_masters) === 1) {
+        permissions.push("Create Masters");
+    }
+    if (Number(row.can_update_masters) === 1) {
+        permissions.push("Update Masters");
+    }
+    if (Number(row.can_view_masters) === 1) {
+        permissions.push("View Masters");
+    }
+    if (Number(row.can_reset_own_password) === 1) {
+        permissions.push("Self Reset");
     }
     if (Number(row.can_manage_complaints) === 1) {
         permissions.push("CMS");

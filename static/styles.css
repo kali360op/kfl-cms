@@ -368,6 +368,22 @@ textarea:focus {
     gap: 14px;
 }
 
+.complaint-context {
+    grid-column: 1 / -1;
+    display: grid;
+    gap: 4px;
+    padding: 10px 12px;
+    border-left: 4px solid var(--green);
+    background: var(--surface-soft);
+}
+
+.complaint-context span {
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+}
+
 .field {
     display: grid;
     gap: 6px;

@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import base64
+import csv
 import hashlib
+import io
 import json
 import mimetypes
 import os
 import secrets
 import sqlite3
 import tempfile
+import zipfile
 from datetime import datetime
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from xml.etree import ElementTree
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -25,6 +30,7 @@ STATIC_DIR = BASE_DIR / "static"
 SESSION_COOKIE = "kfl_cms_session"
 SESSIONS: dict[str, int] = {}
 INFINITE_VALID_TO = "9999-12-31"
+DEFAULT_PASSWORD = "Welcome@123"
 
 
 def now_text() -> str:
@@ -97,6 +103,17 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
                 conn.execute(
                     f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"
                 )
+
+    ensure_columns(
+        conn,
+        "role_master",
+        {
+            "can_create_masters": "INTEGER NOT NULL DEFAULT 0",
+            "can_update_masters": "INTEGER NOT NULL DEFAULT 0",
+            "can_view_masters": "INTEGER NOT NULL DEFAULT 0",
+            "can_reset_own_password": "INTEGER NOT NULL DEFAULT 0",
+        },
+    )
 
     ensure_columns(
         conn,
@@ -173,6 +190,10 @@ def migrate_role_master_plain_unique(conn: sqlite3.Connection) -> None:
                 priority INTEGER NOT NULL DEFAULT 99,
                 can_manage_users INTEGER NOT NULL DEFAULT 0,
                 can_manage_masters INTEGER NOT NULL DEFAULT 0,
+                can_create_masters INTEGER NOT NULL DEFAULT 0,
+                can_update_masters INTEGER NOT NULL DEFAULT 0,
+                can_view_masters INTEGER NOT NULL DEFAULT 0,
+                can_reset_own_password INTEGER NOT NULL DEFAULT 0,
                 can_manage_complaints INTEGER NOT NULL DEFAULT 1,
                 is_active INTEGER NOT NULL DEFAULT 1,
                 used_flag INTEGER NOT NULL DEFAULT 0,
@@ -190,11 +211,13 @@ def migrate_role_master_plain_unique(conn: sqlite3.Connection) -> None:
             """
             INSERT INTO role_master_new
                 (id, role_code, role_name, priority, can_manage_users,
-                 can_manage_masters, can_manage_complaints, is_active, used_flag,
-                 valid_from, valid_to, created_at, created_by, updated_at,
-                 modified_by, modified_at)
+                 can_manage_masters, can_create_masters, can_update_masters,
+                 can_view_masters, can_reset_own_password, can_manage_complaints,
+                 is_active, used_flag, valid_from, valid_to, created_at,
+                 created_by, updated_at, modified_by, modified_at)
             SELECT id, role_code, role_name, priority, can_manage_users,
-                   can_manage_masters, can_manage_complaints, is_active, used_flag,
+                   can_manage_masters, 0, 0,
+                   0, 0, can_manage_complaints, is_active, used_flag,
                    valid_from, valid_to, created_at, created_by, updated_at,
                    modified_by, modified_at
             FROM role_master
@@ -324,9 +347,11 @@ def seed_defaults(conn: sqlite3.Connection) -> None:
 
     departments = [
         ("IT", "Information Technology", "System support and application administration"),
-        ("OPS", "Operations", "Production and daily operations"),
-        ("HR", "Human Resources", "Employee support and policy matters"),
-        ("MNT", "Maintenance", "Plant and equipment maintenance"),
+        ("PERSONAL", "Personnel", "Employee services and personal support"),
+        ("ELECTRICAL", "Electrical", "Electrical systems and maintenance"),
+        ("CIVIL", "Civil", "Civil works and building maintenance"),
+        ("FIRE & SAFETY", "Fire & Safety", "Fire safety and emergency systems"),
+        ("HORTICULTURE", "Horticulture", "Landscape and gardening services"),
     ]
     conn.executemany(
         """
@@ -466,8 +491,8 @@ def seed_defaults(conn: sqlite3.Connection) -> None:
     officer_designation_id = conn.execute(
         "SELECT id FROM designation_master WHERE designation_code = 'M03'"
     ).fetchone()["id"]
-    operations_department_id = conn.execute(
-        "SELECT id FROM department_master WHERE dept_code = 'OPS'"
+    personnel_department_id = conn.execute(
+        "SELECT id FROM department_master WHERE dept_code = 'PERSONAL'"
     ).fetchone()["id"]
 
     seed_employee_user(
@@ -506,7 +531,7 @@ def seed_defaults(conn: sqlite3.Connection) -> None:
         "user",
         "user123",
         "USER",
-        operations_department_id,
+        personnel_department_id,
         officer_designation_id,
         "user@kfl.local",
     )
@@ -624,6 +649,9 @@ class CMSHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/reset-password":
             self.require_login(lambda user: reset_password(self, user))
+            return
+        if path == "/api/bulk-import":
+            self.require_login(lambda user: bulk_import(self, user))
             return
         if path in API_CREATORS:
             self.require_login(lambda user: API_CREATORS[path](self, user))
@@ -796,6 +824,11 @@ class CMSHandler(BaseHTTPRequestHandler):
                         "SELECT id, dept_code, dept_name FROM department_master WHERE is_active = 1 ORDER BY dept_name"
                     ).fetchall()
                 ),
+                "allDepartments": rows_list(
+                    conn.execute(
+                        "SELECT id, dept_code, dept_name, is_active FROM department_master ORDER BY dept_name"
+                    ).fetchall()
+                ),
                 "designations": rows_list(
                     conn.execute(
                         "SELECT id, designation_code, designation_name FROM designation_master WHERE is_active = 1 ORDER BY designation_name"
@@ -832,6 +865,10 @@ class CMSHandler(BaseHTTPRequestHandler):
             options["supervisorUsers"] = [
                 item for item in options["users"]
                 if clean_text(item.get("role_code")).upper() in {"S", "SUP", "SUPERVISOR"}
+            ]
+            options["resetUsers"] = [
+                item for item in options["users"]
+                if clean_text(item.get("user_id")).lower() != "admin"
             ]
         self.send_json(200, options)
 
@@ -917,9 +954,11 @@ def list_roles(handler: CMSHandler, user: dict) -> None:
         rows = conn.execute(
             """
             SELECT id, role_code, role_name, priority, can_manage_users,
-                   can_manage_masters, can_manage_complaints, is_active, used_flag,
-                   valid_from, valid_to, created_at, created_by, updated_at,
-                   modified_by, COALESCE(modified_at, updated_at) AS modified_at
+                   can_manage_masters, can_create_masters, can_update_masters,
+                   can_view_masters, can_reset_own_password, can_manage_complaints,
+                   is_active, used_flag, valid_from, valid_to, created_at,
+                   created_by, updated_at, modified_by,
+                   COALESCE(modified_at, updated_at) AS modified_at
             FROM role_master
             ORDER BY priority, role_name
             """
@@ -949,9 +988,11 @@ def create_role(handler: CMSHandler, user: dict) -> None:
                 """
                 INSERT INTO role_master
                     (role_code, role_name, priority, can_manage_users,
-                     can_manage_masters, can_manage_complaints, is_active, valid_from,
+                     can_manage_masters, can_create_masters, can_update_masters,
+                     can_view_masters, can_reset_own_password,
+                     can_manage_complaints, is_active, valid_from,
                      valid_to, created_by, modified_by, modified_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, CURRENT_TIMESTAMP)
                 """,
                 (
                     payload["role_code"],
@@ -959,6 +1000,10 @@ def create_role(handler: CMSHandler, user: dict) -> None:
                     payload["priority"],
                     payload["can_manage_users"],
                     payload["can_manage_masters"],
+                    payload["can_create_masters"],
+                    payload["can_update_masters"],
+                    payload["can_view_masters"],
+                    payload["can_reset_own_password"],
                     payload["can_manage_complaints"],
                     payload["is_active"],
                     valid_to_for_status(payload["is_active"]),
@@ -994,7 +1039,9 @@ def update_role(handler: CMSHandler, user: dict) -> None:
                 """
                 UPDATE role_master
                 SET role_code = ?, role_name = ?, priority = ?, can_manage_users = ?,
-                    can_manage_masters = ?, can_manage_complaints = ?, is_active = ?,
+                    can_manage_masters = ?, can_create_masters = ?, can_update_masters = ?,
+                    can_view_masters = ?, can_reset_own_password = ?,
+                    can_manage_complaints = ?, is_active = ?,
                     valid_to = ?, updated_at = CURRENT_TIMESTAMP, modified_by = ?,
                     modified_at = CURRENT_TIMESTAMP
                 WHERE id = ?
@@ -1005,6 +1052,10 @@ def update_role(handler: CMSHandler, user: dict) -> None:
                     payload["priority"],
                     payload["can_manage_users"],
                     payload["can_manage_masters"],
+                    payload["can_create_masters"],
+                    payload["can_update_masters"],
+                    payload["can_view_masters"],
+                    payload["can_reset_own_password"],
                     payload["can_manage_complaints"],
                     payload["is_active"],
                     valid_to_for_status(payload["is_active"]),
@@ -1044,6 +1095,10 @@ def role_payload(data: dict) -> dict:
         "priority": int_value(data.get("priority"), 99),
         "can_manage_users": bool_value(data.get("can_manage_users")),
         "can_manage_masters": bool_value(data.get("can_manage_masters")),
+        "can_create_masters": bool_value(data.get("can_create_masters")),
+        "can_update_masters": bool_value(data.get("can_update_masters")),
+        "can_view_masters": bool_value(data.get("can_view_masters")),
+        "can_reset_own_password": bool_value(data.get("can_reset_own_password")),
         "can_manage_complaints": bool_value(data.get("can_manage_complaints")),
         "is_active": bool_value(data.get("is_active", 1)),
     }
@@ -1108,7 +1163,7 @@ def update_department(handler: CMSHandler, user: dict) -> None:
             conn.execute(
                 """
                 UPDATE department_master
-                SET dept_code = ?, dept_name = ?, description = ?, is_active = ?,
+                SET dept_code = ?, dept_name = ?, description = COALESCE(?, description), is_active = ?,
                     valid_to = ?, updated_at = CURRENT_TIMESTAMP, modified_by = ?,
                     modified_at = CURRENT_TIMESTAMP
                 WHERE id = ?
@@ -1216,7 +1271,7 @@ def update_designation(handler: CMSHandler, user: dict) -> None:
             conn.execute(
                 """
                 UPDATE designation_master
-                SET designation_code = ?, designation_name = ?, grade = ?, is_active = ?,
+                SET designation_code = ?, designation_name = ?, grade = COALESCE(?, grade), is_active = ?,
                     valid_to = ?, updated_at = CURRENT_TIMESTAMP, modified_by = ?,
                     modified_at = CURRENT_TIMESTAMP
                 WHERE id = ?
@@ -1323,6 +1378,18 @@ def update_employee(handler: CMSHandler, user: dict) -> None:
             """,
             (*payload.values(), record_id),
         )
+        # Disabling an employee also disables every linked login.  This is
+        # deliberately one-way: re-enabling the employee must not reactivate
+        # a user account that was disabled independently.
+        if not payload["is_active"]:
+            conn.execute(
+                """
+                UPDATE user_master
+                SET is_active = 0, updated_at = CURRENT_TIMESTAMP
+                WHERE employee_id = ?
+                """,
+                (record_id,),
+            )
     handler.send_json(200, {"ok": True})
 
 
@@ -1340,6 +1407,14 @@ def delete_employee(handler: CMSHandler, user: dict) -> None:
             """,
             (record_id,),
         )
+        conn.execute(
+            """
+            UPDATE user_master
+            SET is_active = 0, updated_at = CURRENT_TIMESTAMP
+            WHERE employee_id = ?
+            """,
+            (record_id,),
+        )
     handler.send_json(200, {"ok": True})
 
 
@@ -1354,6 +1429,211 @@ def employee_payload(data: dict) -> dict:
         "phone": optional_text(data.get("phone")),
         "is_active": bool_value(data.get("is_active", 1)),
     }
+
+
+CSV_TEMPLATE_HEADERS = ("Depatment", "Designation", "Employee", "Role")
+
+
+def reference_key(value: object) -> str:
+    return clean_text(value).upper()
+
+
+def employee_csv_parts(value: object) -> tuple[str, str]:
+    """Return an employee code and display name from a CSV Employee cell."""
+    employee = clean_text(value)
+    if " - " in employee:
+        code, name = (clean_text(part) for part in employee.split(" - ", 1))
+        return code.upper(), name
+    return employee.upper(), ""
+
+
+def spreadsheet_column_index(reference: str) -> int:
+    letters = "".join(character for character in reference if character.isalpha()).upper()
+    index = 0
+    for character in letters:
+        index = (index * 26) + (ord(character) - ord("A") + 1)
+    return index - 1
+
+
+def spreadsheet_rows(file_name: str, file_data: str, csv_text: str) -> tuple[set[str], list[dict[str, object]]]:
+    """Read the first worksheet of a CSV or .xlsx bulk-upload file."""
+    if file_name.lower().endswith(".xlsx"):
+        raw = base64.b64decode(file_data, validate=True)
+        namespace = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        with zipfile.ZipFile(io.BytesIO(raw)) as workbook:
+            shared_strings: list[str] = []
+            if "xl/sharedStrings.xml" in workbook.namelist():
+                shared_root = ElementTree.fromstring(workbook.read("xl/sharedStrings.xml"))
+                shared_strings = ["".join(item.itertext()) for item in shared_root.findall(f"{namespace}si")]
+            sheet_names = sorted(name for name in workbook.namelist() if name.startswith("xl/worksheets/") and name.endswith(".xml"))
+            if not sheet_names:
+                raise ValueError("Excel file does not contain a worksheet")
+            sheet_root = ElementTree.fromstring(workbook.read(sheet_names[0]))
+            source_rows: list[list[str]] = []
+            for row in sheet_root.findall(f".//{namespace}sheetData/{namespace}row"):
+                values: list[str] = []
+                for cell in row.findall(f"{namespace}c"):
+                    column = spreadsheet_column_index(cell.get("r", ""))
+                    while len(values) <= column:
+                        values.append("")
+                    value = cell.findtext(f"{namespace}v", "")
+                    if cell.get("t") == "s" and value:
+                        value = shared_strings[int(value)]
+                    elif cell.get("t") == "inlineStr":
+                        value = "".join(cell.find(f"{namespace}is").itertext()) if cell.find(f"{namespace}is") is not None else ""
+                    values[column] = value
+                if any(clean_text(value) for value in values):
+                    source_rows.append(values)
+        if not source_rows:
+            return set(), []
+        header_names = [clean_text(value) for value in source_rows[0]]
+        headers = {reference_key(name) for name in header_names}
+        return headers, [
+            {header_names[index]: values[index] if index < len(values) else "" for index in range(len(header_names)) if header_names[index]}
+            for values in source_rows[1:]
+        ]
+
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+    headers = {reference_key(name) for name in (reader.fieldnames or [])}
+    return headers, [
+        {clean_text(key): value for key, value in row.items() if key is not None}
+        for row in reader
+    ]
+
+
+def bulk_import(handler: CMSHandler, user: dict) -> None:
+    if not handler.require_user_access(user):
+        return
+
+    data = handler.parse_body()
+    target = clean_text(data.get("target")).lower()
+    file_name = clean_text(data.get("file_name"), "upload.csv")
+    file_data = str(data.get("file_data") or "")
+    csv_text = str(data.get("csv") or "")
+    if target not in {"employees", "users"}:
+        handler.send_json(400, {"error": "Choose Employee or User import"})
+        return
+    if not csv_text.strip() and not file_data:
+        handler.send_json(400, {"error": "Choose a CSV or Excel file to import"})
+        return
+
+    try:
+        headers, rows = spreadsheet_rows(file_name, file_data, csv_text)
+    except (ValueError, csv.Error, zipfile.BadZipFile, ElementTree.ParseError) as exc:
+        handler.send_json(400, {"error": f"Invalid upload file: {exc}"})
+        return
+
+    if (
+        not rows
+        or not {"DESIGNATION", "EMPLOYEE", "ROLE"}.issubset(headers)
+        or not {"DEPATMENT", "DEPARTMENT"}.intersection(headers)
+    ):
+        handler.send_json(400, {"error": "CSV headers must be: Depatment, Designation, Employee, Role"})
+        return
+
+    errors: list[str] = []
+    prepared: list[tuple[str, str, sqlite3.Row | None, sqlite3.Row, sqlite3.Row, sqlite3.Row | None]] = []
+    with get_db() as conn:
+        departments = conn.execute("SELECT id, dept_code, dept_name FROM department_master WHERE is_active = 1").fetchall()
+        designations = conn.execute("SELECT id, designation_code, designation_name FROM designation_master WHERE is_active = 1").fetchall()
+        roles = conn.execute("SELECT id, role_code, role_name FROM role_master WHERE is_active = 1").fetchall()
+        employees = conn.execute("SELECT id, employee_code, employee_name, is_active FROM employee_master").fetchall()
+        users = conn.execute("SELECT id, user_id, employee_id FROM user_master").fetchall()
+
+        def lookup(items: list[sqlite3.Row], value: object, *keys: str) -> sqlite3.Row | None:
+            requested = reference_key(value)
+            return next((item for item in items if requested in {reference_key(item[key]) for key in keys}), None)
+
+        new_employee_codes: set[str] = set()
+        for row_number, row in enumerate(rows, start=2):
+            department_value = row.get("Depatment", row.get("Department", ""))
+            department = lookup(departments, department_value, "dept_code", "dept_name")
+            designation = lookup(designations, row.get("Designation", ""), "designation_code", "designation_name")
+            employee_code, employee_name = employee_csv_parts(row.get("Employee", ""))
+            employee = lookup(employees, employee_code, "employee_code") or lookup(employees, row.get("Employee", ""), "employee_name")
+            if employee:
+                employee_code = employee["employee_code"]
+            role = lookup(roles, row.get("Role", ""), "role_code", "role_name") if target == "users" else None
+
+            if not department:
+                errors.append(f"Row {row_number}: department not found or inactive")
+            if not designation:
+                errors.append(f"Row {row_number}: designation not found or inactive")
+            if not employee and not employee_name:
+                errors.append(f"Row {row_number}: use Employee as CODE - Name when adding a new employee")
+            if not employee and employee_code in new_employee_codes:
+                errors.append(f"Row {row_number}: employee code {employee_code} is repeated")
+            if target == "users" and not role:
+                errors.append(f"Row {row_number}: role not found or inactive")
+            if target == "users" and (
+                not employee
+                or not any(item["employee_id"] == employee["id"] for item in users)
+            ):
+                conflicting_user = next((item for item in users if reference_key(item["user_id"]) == employee_code), None)
+                if conflicting_user:
+                    errors.append(f"Row {row_number}: user ID {employee_code} is already assigned to another employee")
+            if len(errors) >= 10:
+                break
+            if department and designation and (employee or employee_name) and (target != "users" or role):
+                prepared.append((employee_code, employee_name, employee, department, designation, role))
+                if not employee:
+                    new_employee_codes.add(employee_code)
+
+        if errors:
+            handler.send_json(400, {"error": "Import was not applied. " + " | ".join(errors)})
+            return
+
+        added_employees = 0
+        added_users = 0
+        for employee_code, employee_name, employee, department, designation, role in prepared:
+            if employee:
+                conn.execute(
+                    """
+                    UPDATE employee_master
+                    SET department_id = ?, designation_id = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (department["id"], designation["id"], employee["id"]),
+                )
+                employee_id = employee["id"]
+                employee_display_name = employee["employee_name"]
+                employee_is_active = employee["is_active"]
+            else:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO employee_master
+                        (employee_code, employee_name, department_id, designation_id, is_active)
+                    VALUES (?, ?, ?, ?, 1)
+                    """,
+                    (employee_code, employee_name, department["id"], designation["id"]),
+                )
+                employee_id = cursor.lastrowid
+                employee_display_name = employee_name
+                employee_is_active = 1
+                added_employees += 1
+
+            if target == "users" and role:
+                existing_user = conn.execute(
+                    "SELECT id FROM user_master WHERE employee_id = ?",
+                    (employee_id,),
+                ).fetchone()
+                if existing_user:
+                    conn.execute(
+                        "UPDATE user_master SET role_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (role["id"], existing_user["id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO user_master
+                            (user_id, password_hash, employee_id, role_id, full_name, is_active, must_reset_password)
+                        VALUES (?, ?, ?, ?, ?, ?, 1)
+                        """,
+                        (employee_code, hash_password(DEFAULT_PASSWORD), employee_id, role["id"], employee_display_name, employee_is_active),
+                    )
+                    added_users += 1
+
+    handler.send_json(200, {"ok": True, "employees_added": added_employees, "users_added": added_users, "rows_processed": len(prepared)})
 
 
 def list_users(handler: CMSHandler, user: dict) -> None:
@@ -1921,22 +2201,64 @@ def reset_password(handler: CMSHandler, user: dict) -> None:
     if not handler.require_user_access(user):
         return
     data = handler.parse_body()
-    target_user_id = optional_int(data.get("target_user_id"))
-    new_password = clean_text(data.get("new_password"))
-    if not target_user_id or not new_password:
-        handler.send_json(400, {"error": "User and new password are required"})
+    if clean_text(data.get("action")) == "admin":
+        old_password = str(data.get("old_password") or "")
+        new_password = str(data.get("new_password") or "")
+        if clean_text(user.get("user_id")).lower() != "admin":
+            handler.send_json(403, {"error": "Only the administrator can change the administrator password"})
+            return
+        if not old_password or not new_password:
+            handler.send_json(400, {"error": "Current and new passwords are required"})
+            return
+        if len(new_password) < 6:
+            handler.send_json(400, {"error": "Password must be at least 6 characters"})
+            return
+        with get_db() as conn:
+            account = conn.execute(
+                "SELECT password_hash FROM user_master WHERE id = ? AND LOWER(user_id) = 'admin'",
+                (user["id"],),
+            ).fetchone()
+            if not account or account["password_hash"] != hash_password(old_password):
+                handler.send_json(400, {"error": "Current password is incorrect"})
+                return
+            conn.execute(
+                """
+                UPDATE user_master
+                SET password_hash = ?, must_reset_password = 0, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (hash_password(new_password), user["id"]),
+            )
+        handler.send_json(200, {"ok": True})
         return
-    if len(new_password) < 6:
-        handler.send_json(400, {"error": "Password must be at least 6 characters"})
+
+    target_user_id = optional_int(data.get("target_user_id"))
+    department_id = optional_int(data.get("department_id"))
+    if not target_user_id or not department_id:
+        handler.send_json(400, {"error": "Department and user are required"})
         return
     with get_db() as conn:
+        target = conn.execute(
+            """
+            SELECT u.id
+            FROM user_master u
+            JOIN employee_master e ON e.id = u.employee_id
+            WHERE u.id = ? AND e.department_id = ?
+              AND LOWER(u.user_id) <> 'admin'
+              AND UPPER(e.employee_code) <> 'KFL001'
+            """,
+            (target_user_id, department_id),
+        ).fetchone()
+        if not target:
+            handler.send_json(400, {"error": "Choose a user from the selected department"})
+            return
         conn.execute(
             """
             UPDATE user_master
             SET password_hash = ?, must_reset_password = 1, updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
             """,
-            (hash_password(new_password), target_user_id),
+            (hash_password(DEFAULT_PASSWORD), target_user_id),
         )
     handler.send_json(200, {"ok": True})
 
